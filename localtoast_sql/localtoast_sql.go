@@ -65,15 +65,15 @@ func (a *localScanAPIProvider) fullPath(entryPath string) string {
 }
 
 func (a *localScanAPIProvider) OpenFile(ctx context.Context, filePath string) (io.ReadCloser, error) {
-	return localfilereader.OpenFile(ctx, a.fullPath(filePath))
+	return localfilereader.OpenFile(ctx, a.fullPath(filePath), a.chrootPath)
 }
 
 func (a *localScanAPIProvider) OpenDir(ctx context.Context, path string) (scanapi.DirReader, error) {
-	return localfilereader.OpenDir(ctx, a.fullPath(path))
+	return localfilereader.OpenDir(ctx, a.fullPath(path), a.chrootPath)
 }
 
 func (a *localScanAPIProvider) FilePermissions(ctx context.Context, filePath string) (*apb.PosixPermissions, error) {
-	return localfilereader.FilePermissions(ctx, a.fullPath(filePath))
+	return localfilereader.FilePermissions(ctx, a.fullPath(filePath), a.chrootPath)
 }
 
 func (a *localScanAPIProvider) SupportedDatabase() (ipb.SQLCheck_SQLDatabase, error) {

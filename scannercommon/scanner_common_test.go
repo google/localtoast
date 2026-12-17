@@ -19,8 +19,10 @@ import (
 	"errors"
 	"io"
 	"io/ioutil"
+	"os"
 	"path"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -42,15 +44,15 @@ var testDirPath = ""
 type testAPIProvider struct{}
 
 func (testAPIProvider) OpenFile(ctx context.Context, filePath string) (io.ReadCloser, error) {
-	return localfilereader.OpenFile(ctx, path.Join(testDirPath, filePath))
+	return localfilereader.OpenFile(ctx, path.Join(testDirPath, filePath), testDirPath)
 }
 
 func (testAPIProvider) OpenDir(ctx context.Context, dirPath string) (scanapi.DirReader, error) {
-	return localfilereader.OpenDir(ctx, path.Join(testDirPath, dirPath))
+	return localfilereader.OpenDir(ctx, path.Join(testDirPath, dirPath), testDirPath)
 }
 
 func (testAPIProvider) FilePermissions(ctx context.Context, filePath string) (*apb.PosixPermissions, error) {
-	return localfilereader.FilePermissions(ctx, path.Join(testDirPath, filePath))
+	return localfilereader.FilePermissions(ctx, path.Join(testDirPath, filePath), testDirPath)
 }
 
 func (testAPIProvider) SQLQuery(ctx context.Context, query string) (string, error) {
@@ -69,6 +71,15 @@ func TestRunScan(t *testing.T) {
 	testFile := "test.txt"
 	if err := ioutil.WriteFile(filepath.Join(testDirPath, testFile), []byte("text"), 0644); err != nil {
 		t.Fatalf("Error while creating file %s: %v", testFile, err)
+	}
+	outsideSecret := "HOST_ONLY_SECRET"
+	outsideFile := filepath.Join(t.TempDir(), "secret.txt")
+	if err := os.WriteFile(outsideFile, []byte(outsideSecret), 0600); err != nil {
+		t.Fatalf("Error while creating outside file %s: %v", outsideFile, err)
+	}
+	outsideSymlink := "outside_link.txt"
+	if err := os.Symlink(outsideFile, filepath.Join(testDirPath, outsideSymlink)); err != nil {
+		t.Fatalf("Error while creating symlink %s: %v", outsideSymlink, err)
 	}
 
 	flags := &cli.Flags{
@@ -105,6 +116,16 @@ func TestRunScan(t *testing.T) {
 			expectedNonCompliantCount: 1,
 			expectedExitCode:          2,
 		},
+		{
+			description: "symlink outside chroot does not fail scan or leak content",
+			check: &ipb.FileCheck{
+				FilesToCheck: []*ipb.FileSet{testconfigcreator.SingleFileWithPath(outsideSymlink)},
+				CheckType:    &ipb.FileCheck_Content{Content: &ipb.ContentCheck{Content: ""}},
+			},
+			expectedCompliantCount:    0,
+			expectedNonCompliantCount: 1,
+			expectedExitCode:          2,
+		},
 	}
 
 	for _, tc := range testCases {
@@ -133,6 +154,9 @@ func TestRunScan(t *testing.T) {
 			}
 			if tc.expectedNonCompliantCount != len(result.GetNonCompliantBenchmarks()) {
 				t.Errorf("unexpected non-compliant benchmark count, want %d got %d", tc.expectedNonCompliantCount, len(result.GetNonCompliantBenchmarks()))
+			}
+			if strings.Contains(result.String(), outsideSecret) {
+				t.Errorf("scan result leaked content from outside chroot: %v", result)
 			}
 		})
 	}

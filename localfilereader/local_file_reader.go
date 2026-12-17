@@ -17,10 +17,12 @@ package localfilereader
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"os/user"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -83,14 +85,75 @@ func newCachedIDLookup(lookupFunc func(int) (string, error)) cachedIDLookup {
 	}
 }
 
-// OpenFile opens the specified file for reading.
-func OpenFile(ctx context.Context, path string) (io.ReadCloser, error) {
-	return os.Open(path)
+// resolvePathInChroot canonicalizes path and chrootPath and verifies that path
+// stays within chrootPath. When followFinal is false, only ancestor directories
+// of path are resolved so callers using os.Lstat still inspect a final symlink
+// itself rather than its target. Paths resolving outside chrootPath return an
+// error wrapping os.ErrNotExist so the scanner treats them as absent instead of
+// aborting the scan.
+func resolvePathInChroot(path string, chrootPath string, followFinal bool) (string, error) {
+	if chrootPath == "" {
+		return path, nil
+	}
+	absChroot, err := filepath.Abs(chrootPath)
+	if err != nil {
+		return "", err
+	}
+	resolvedChroot, err := filepath.EvalSymlinks(absChroot)
+	if err != nil {
+		return "", err
+	}
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	if absPath == absChroot {
+		return resolvedChroot, nil
+	}
+	var resolvedPath string
+	if followFinal {
+		resolvedPath, err = filepath.EvalSymlinks(absPath)
+		if err != nil {
+			return "", err
+		}
+	} else {
+		resolvedDir, err := filepath.EvalSymlinks(filepath.Dir(absPath))
+		if err != nil {
+			return "", err
+		}
+		resolvedPath = filepath.Join(resolvedDir, filepath.Base(absPath))
+	}
+	// Per https://stackoverflow.com/questions/28024731/check-if-given-path-is-a-subdirectory-of-another-in-golang
+	// filepath.Rel works for out-of-root checks on Linux and Localtoast doesn't support Windows at the moment.
+	rel, err := filepath.Rel(resolvedChroot, resolvedPath)
+	if err != nil {
+		return "", err
+	}
+	if strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || rel == ".." {
+		return "", fmt.Errorf("path %s resolves to %s which is outside of chroot %s: %w", path, resolvedPath, chrootPath, os.ErrNotExist)
+	}
+	return resolvedPath, nil
+}
+
+// OpenFile opens the specified file for reading. If chrootPath is non-empty,
+// it rejects paths resolving outside of chrootPath with an error wrapping os.ErrNotExist.
+func OpenFile(ctx context.Context, path string, chrootPath string) (io.ReadCloser, error) {
+	resolvedPath, err := resolvePathInChroot(path, chrootPath, true)
+	if err != nil {
+		return nil, err
+	}
+	return os.Open(resolvedPath)
 }
 
 // FilePermissions returns unix permission-related data for the specified file or directory.
-func FilePermissions(ctx context.Context, path string) (*apb.PosixPermissions, error) {
-	fi, err := os.Lstat(path)
+// If chrootPath is non-empty, it rejects paths whose location (including ancestor
+// directories) resolves outside of chrootPath with an error wrapping os.ErrNotExist.
+func FilePermissions(ctx context.Context, path string, chrootPath string) (*apb.PosixPermissions, error) {
+	resolvedPath, err := resolvePathInChroot(path, chrootPath, false)
+	if err != nil {
+		return nil, err
+	}
+	fi, err := os.Lstat(resolvedPath)
 	if err != nil {
 		return nil, err
 	}
@@ -139,9 +202,14 @@ func FilePermissions(ctx context.Context, path string) (*apb.PosixPermissions, e
 	}, nil
 }
 
-// OpenDir opens the specified directory to list its content.
-func OpenDir(ctx context.Context, dirPath string) (scanapi.DirReader, error) {
-	f, err := os.Open(dirPath)
+// OpenDir opens the specified directory to list its content. If chrootPath is non-empty,
+// it rejects paths resolving outside of chrootPath with an error wrapping os.ErrNotExist.
+func OpenDir(ctx context.Context, dirPath string, chrootPath string) (scanapi.DirReader, error) {
+	resolvedPath, err := resolvePathInChroot(dirPath, chrootPath, true)
+	if err != nil {
+		return nil, err
+	}
+	f, err := os.Open(resolvedPath)
 	if err != nil {
 		return nil, err
 	}

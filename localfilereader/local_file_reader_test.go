@@ -16,11 +16,13 @@ package localfilereader_test
 
 import (
 	"context"
+	"errors"
 	"io/ioutil"
 	"os"
 	"os/user"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -62,9 +64,9 @@ func createTestFiles(t *testing.T) string {
 func TestOpenFile(t *testing.T) {
 	testDirPath := createTestFiles(t)
 	testFilePath := filepath.Join(testDirPath, fileName)
-	reader, err := localfilereader.OpenFile(context.Background(), testFilePath)
+	reader, err := localfilereader.OpenFile(context.Background(), testFilePath, "")
 	if err != nil {
-		t.Fatalf("localfilereader.OpenFile(%s) had unexpected error: %v", testFilePath, err)
+		t.Fatalf("localfilereader.OpenFile(%s, \"\") had unexpected error: %v", testFilePath, err)
 	}
 	content, err := ioutil.ReadAll(reader)
 	if err != nil {
@@ -75,10 +77,185 @@ func TestOpenFile(t *testing.T) {
 	}
 }
 
+type chrootTestLayout struct {
+	baseDir         string
+	chrootDir       string
+	chrootLink      string
+	inFile          string
+	inSubdir        string
+	inAbsFileLink   string
+	inRelFileLink   string
+	inDirLink       string
+	outFile         string
+	outAbsFileLink  string
+	outRelFileLink  string
+	outDirLink      string
+	siblingFileLink string
+}
+
+func createChrootTestLayout(t *testing.T) chrootTestLayout {
+	t.Helper()
+	baseDir := t.TempDir()
+	chrootDir := filepath.Join(baseDir, "chroot")
+	outsideDir := filepath.Join(baseDir, "outside")
+	siblingDir := filepath.Join(baseDir, "chroot_sibling")
+	inSubdir := filepath.Join(chrootDir, "subdir")
+	for _, d := range []string{chrootDir, outsideDir, siblingDir, inSubdir} {
+		if err := os.Mkdir(d, 0750); err != nil {
+			t.Fatalf("os.Mkdir(%s): %v", d, err)
+		}
+	}
+	inFile := filepath.Join(chrootDir, fileName)
+	outFile := filepath.Join(outsideDir, "secret")
+	siblingFile := filepath.Join(siblingDir, "secret")
+	if err := os.WriteFile(inFile, []byte(fileContent), filePermission); err != nil {
+		t.Fatalf("os.WriteFile(%s): %v", inFile, err)
+	}
+	if err := os.WriteFile(outFile, []byte("OUTSIDE_CONTENT"), 0600); err != nil {
+		t.Fatalf("os.WriteFile(%s): %v", outFile, err)
+	}
+	if err := os.WriteFile(siblingFile, []byte("SIBLING_CONTENT"), 0600); err != nil {
+		t.Fatalf("os.WriteFile(%s): %v", siblingFile, err)
+	}
+	l := chrootTestLayout{
+		baseDir:         baseDir,
+		chrootDir:       chrootDir,
+		chrootLink:      filepath.Join(baseDir, "chroot_link"),
+		inFile:          inFile,
+		inSubdir:        inSubdir,
+		inAbsFileLink:   filepath.Join(chrootDir, "in_abs_link"),
+		inRelFileLink:   filepath.Join(inSubdir, "in_rel_link"),
+		inDirLink:       filepath.Join(chrootDir, "in_dir_link"),
+		outFile:         outFile,
+		outAbsFileLink:  filepath.Join(chrootDir, "out_abs_link"),
+		outRelFileLink:  filepath.Join(chrootDir, "out_rel_link"),
+		outDirLink:      filepath.Join(chrootDir, "out_dir_link"),
+		siblingFileLink: filepath.Join(chrootDir, "sibling_link"),
+	}
+	links := [][2]string{
+		{chrootDir, l.chrootLink},
+		{inFile, l.inAbsFileLink},
+		{filepath.Join("..", fileName), l.inRelFileLink},
+		{inSubdir, l.inDirLink},
+		{outFile, l.outAbsFileLink},
+		{filepath.Join("..", "outside", "secret"), l.outRelFileLink},
+		{outsideDir, l.outDirLink},
+		{siblingFile, l.siblingFileLink},
+	}
+	for _, link := range links {
+		if err := os.Symlink(link[0], link[1]); err != nil {
+			t.Fatalf("os.Symlink(%s, %s): %v", link[0], link[1], err)
+		}
+	}
+	return l
+}
+
+func TestOpenFileSymlinkChroot(t *testing.T) {
+	l := createChrootTestLayout(t)
+	t.Chdir(l.baseDir)
+	testCases := []struct {
+		desc        string
+		filePath    string
+		chrootPath  string
+		wantContent string
+		wantErr     bool
+	}{
+		{
+			desc:        "absolute symlink inside chroot",
+			filePath:    l.inAbsFileLink,
+			chrootPath:  l.chrootDir,
+			wantContent: fileContent,
+		},
+		{
+			desc:        "relative symlink inside chroot",
+			filePath:    l.inRelFileLink,
+			chrootPath:  l.chrootDir,
+			wantContent: fileContent,
+		},
+		{
+			desc:        "symlinked chroot path",
+			filePath:    filepath.Join(l.chrootLink, "in_abs_link"),
+			chrootPath:  l.chrootLink,
+			wantContent: fileContent,
+		},
+		{
+			desc:        "relative chroot path",
+			filePath:    filepath.Join("chroot", "in_abs_link"),
+			chrootPath:  "chroot",
+			wantContent: fileContent,
+		},
+		{
+			desc:        "empty chroot allows symlink outside dir",
+			filePath:    l.outAbsFileLink,
+			chrootPath:  "",
+			wantContent: "OUTSIDE_CONTENT",
+		},
+		{
+			desc:       "absolute symlink outside chroot",
+			filePath:   l.outAbsFileLink,
+			chrootPath: l.chrootDir,
+			wantErr:    true,
+		},
+		{
+			desc:       "relative symlink outside chroot",
+			filePath:   l.outRelFileLink,
+			chrootPath: l.chrootDir,
+			wantErr:    true,
+		},
+		{
+			desc:       "intermediate directory symlink outside chroot",
+			filePath:   filepath.Join(l.outDirLink, "secret"),
+			chrootPath: l.chrootDir,
+			wantErr:    true,
+		},
+		{
+			desc:       "dot-dot traversal to regular file outside chroot",
+			filePath:   filepath.Join(l.chrootDir, "..", "outside", "secret"),
+			chrootPath: l.chrootDir,
+			wantErr:    true,
+		},
+		{
+			desc:       "symlink to sibling directory sharing chroot prefix",
+			filePath:   l.siblingFileLink,
+			chrootPath: l.chrootDir,
+			wantErr:    true,
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.desc, func(t *testing.T) {
+			reader, err := localfilereader.OpenFile(context.Background(), tc.filePath, tc.chrootPath)
+			if tc.wantErr {
+				if err == nil {
+					reader.Close()
+					t.Fatalf("localfilereader.OpenFile(%s, %s): got nil, want error", tc.filePath, tc.chrootPath)
+				}
+				if !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("localfilereader.OpenFile(%s, %s): got %v, want error wrapping os.ErrNotExist", tc.filePath, tc.chrootPath, err)
+				}
+				if !strings.Contains(err.Error(), tc.filePath) {
+					t.Errorf("localfilereader.OpenFile(%s, %s): error %q does not include original path", tc.filePath, tc.chrootPath, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("localfilereader.OpenFile(%s, %s): %v", tc.filePath, tc.chrootPath, err)
+			}
+			defer reader.Close()
+			content, err := ioutil.ReadAll(reader)
+			if err != nil {
+				t.Fatalf("ReadAll(%s): %v", tc.filePath, err)
+			}
+			if string(content) != tc.wantContent {
+				t.Errorf("Got file content %q, want %q", content, tc.wantContent)
+			}
+		})
+	}
+}
+
 func TestOpenPropagatesError(t *testing.T) {
 	testDirPath := createTestFiles(t)
 	nonExistentFilePath := filepath.Join(testDirPath, "non-existent-file")
-	_, err := localfilereader.OpenFile(context.Background(), nonExistentFilePath)
+	_, err := localfilereader.OpenFile(context.Background(), nonExistentFilePath, "")
 	if err == nil {
 		t.Errorf("localfilereader.OpenFile(%s) didn't return an error", nonExistentFilePath)
 	}
@@ -86,7 +263,7 @@ func TestOpenPropagatesError(t *testing.T) {
 
 func TestOpenDir(t *testing.T) {
 	testDirPath := createTestFiles(t)
-	d, err := localfilereader.OpenDir(context.Background(), testDirPath)
+	d, err := localfilereader.OpenDir(context.Background(), testDirPath, "")
 	if err != nil {
 		t.Fatalf("localfilereader.OpenDir(%s) had unexpected error: %v", testDirPath, err)
 	}
@@ -111,7 +288,7 @@ func TestOpenDir(t *testing.T) {
 func TestOpenDirPropagatesError(t *testing.T) {
 	testDirPath := createTestFiles(t)
 	nonExistentDirPath := filepath.Join(testDirPath, "non-existent-dir")
-	d, err := localfilereader.OpenDir(context.Background(), nonExistentDirPath)
+	d, err := localfilereader.OpenDir(context.Background(), nonExistentDirPath, "")
 	if err == nil {
 		d.Close()
 		t.Errorf("localfilereader.OpenDir(%s) err got: %v, want: error", nonExistentDirPath, err)
@@ -121,7 +298,7 @@ func TestOpenDirPropagatesError(t *testing.T) {
 func TestOpenDirErrNextAfterRemove(t *testing.T) {
 	testDirPath := createTestFiles(t)
 	dirPath := filepath.Join(testDirPath, dirName)
-	d, err := localfilereader.OpenDir(context.Background(), dirPath)
+	d, err := localfilereader.OpenDir(context.Background(), dirPath, "")
 	if err != nil {
 		t.Fatalf("localfilereader.OpenDir(%s) had unexpected error: %v", dirPath, err)
 	}
@@ -141,7 +318,7 @@ func TestOpenDirErrNextAfterRemove(t *testing.T) {
 func TestOpenDirErrEntryBeforeNext(t *testing.T) {
 	testDirPath := createTestFiles(t)
 	dirPath := filepath.Join(testDirPath, dirName)
-	d, err := localfilereader.OpenDir(context.Background(), dirPath)
+	d, err := localfilereader.OpenDir(context.Background(), dirPath, "")
 	if err != nil {
 		t.Fatalf("localfilereader.OpenDir(%s) had unexpected error: %v", dirPath, err)
 	}
@@ -154,7 +331,7 @@ func TestOpenDirErrEntryBeforeNext(t *testing.T) {
 func TestOpenDirErrAfterClose(t *testing.T) {
 	testDirPath := createTestFiles(t)
 	dirPath := filepath.Join(testDirPath, dirName)
-	d, err := localfilereader.OpenDir(context.Background(), dirPath)
+	d, err := localfilereader.OpenDir(context.Background(), dirPath, "")
 	if err != nil {
 		t.Fatalf("localfilereader.OpenDir(%s) had unexpected error: %v", dirPath, err)
 	}
@@ -167,10 +344,145 @@ func TestOpenDirErrAfterClose(t *testing.T) {
 	}
 }
 
+func TestOpenDirChroot(t *testing.T) {
+	l := createChrootTestLayout(t)
+	testCases := []struct {
+		desc       string
+		dirPath    string
+		chrootPath string
+		wantErr    bool
+	}{
+		{
+			desc:       "chroot root",
+			dirPath:    l.chrootDir,
+			chrootPath: l.chrootDir,
+		},
+		{
+			desc:       "directory inside chroot",
+			dirPath:    l.inSubdir,
+			chrootPath: l.chrootDir,
+		},
+		{
+			desc:       "directory symlink inside chroot",
+			dirPath:    l.inDirLink,
+			chrootPath: l.chrootDir,
+		},
+		{
+			desc:       "directory symlink outside chroot",
+			dirPath:    l.outDirLink,
+			chrootPath: l.chrootDir,
+			wantErr:    true,
+		},
+		{
+			desc:       "dot-dot traversal outside chroot",
+			dirPath:    filepath.Join(l.chrootDir, "..", "outside"),
+			chrootPath: l.chrootDir,
+			wantErr:    true,
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.desc, func(t *testing.T) {
+			d, err := localfilereader.OpenDir(context.Background(), tc.dirPath, tc.chrootPath)
+			if tc.wantErr {
+				if err == nil {
+					d.Close()
+					t.Fatalf("localfilereader.OpenDir(%s, %s): got nil, want error", tc.dirPath, tc.chrootPath)
+				}
+				if !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("localfilereader.OpenDir(%s, %s): got %v, want error wrapping os.ErrNotExist", tc.dirPath, tc.chrootPath, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("localfilereader.OpenDir(%s, %s): %v", tc.dirPath, tc.chrootPath, err)
+			}
+			d.Close()
+		})
+	}
+}
+
+func TestFilePermissionsChroot(t *testing.T) {
+	l := createChrootTestLayout(t)
+	linkInfo, err := os.Lstat(l.inAbsFileLink)
+	if err != nil {
+		t.Fatalf("os.Lstat(%s): %v", l.inAbsFileLink, err)
+	}
+	wantLinkPerm := int32(linkInfo.Mode().Perm())
+	testCases := []struct {
+		desc       string
+		filePath   string
+		chrootPath string
+		wantPerm   int32
+		wantErr    bool
+	}{
+		{
+			desc:       "file inside chroot",
+			filePath:   l.inFile,
+			chrootPath: l.chrootDir,
+			wantPerm:   filePermission,
+		},
+		{
+			desc:       "chroot root",
+			filePath:   l.chrootDir,
+			chrootPath: l.chrootDir,
+		},
+		{
+			desc:       "symlinked chroot root",
+			filePath:   l.chrootLink,
+			chrootPath: l.chrootLink,
+		},
+		{
+			desc:       "symlink inside chroot reports symlink mode",
+			filePath:   l.inAbsFileLink,
+			chrootPath: l.chrootDir,
+			wantPerm:   wantLinkPerm,
+		},
+		{
+			desc:       "symlink pointing outside chroot does not follow target",
+			filePath:   l.outAbsFileLink,
+			chrootPath: l.chrootDir,
+			wantPerm:   wantLinkPerm,
+		},
+		{
+			desc:       "intermediate directory symlink outside chroot",
+			filePath:   filepath.Join(l.outDirLink, "secret"),
+			chrootPath: l.chrootDir,
+			wantErr:    true,
+		},
+		{
+			desc:       "dot-dot traversal outside chroot",
+			filePath:   filepath.Join(l.chrootDir, "..", "outside", "secret"),
+			chrootPath: l.chrootDir,
+			wantErr:    true,
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.desc, func(t *testing.T) {
+			perm, err := localfilereader.FilePermissions(context.Background(), tc.filePath, tc.chrootPath)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("localfilereader.FilePermissions(%s, %s): got %v, want error", tc.filePath, tc.chrootPath, perm)
+				}
+				if !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("localfilereader.FilePermissions(%s, %s): got %v, want error wrapping os.ErrNotExist", tc.filePath, tc.chrootPath, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("localfilereader.FilePermissions(%s, %s): %v", tc.filePath, tc.chrootPath, err)
+			}
+			if tc.wantPerm != 0 && perm.GetPermissionNum() != tc.wantPerm {
+				t.Errorf("localfilereader.FilePermissions(%s, %s) returned %o, want %o",
+					tc.filePath, tc.chrootPath, perm.GetPermissionNum(), tc.wantPerm)
+			}
+		})
+	}
+}
+
 func TestFilePermissionsCorrectPermissionNumbers(t *testing.T) {
 	testDirPath := createTestFiles(t)
 	testFilePath := filepath.Join(testDirPath, fileName)
-	permission, err := localfilereader.FilePermissions(context.Background(), testFilePath)
+	permission, err := localfilereader.FilePermissions(context.Background(), testFilePath, "")
 	if err != nil {
 		t.Fatalf("localfilereader.FilePermissions(%s) had unexpected error: %v", testFilePath, err)
 	}
@@ -195,7 +507,7 @@ func TestFilePermissionsCorrectSpecialFlags(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.desc, func(t *testing.T) {
 			os.Chmod(testFilePath, os.FileMode(filePermission)|tc.flagToAdd)
-			permission, err := localfilereader.FilePermissions(context.Background(), testFilePath)
+			permission, err := localfilereader.FilePermissions(context.Background(), testFilePath, "")
 			if err != nil {
 				t.Fatalf("localfilereader.FilePermissions(%s) had unexpected error: %v", testFilePath, err)
 			}
@@ -210,7 +522,7 @@ func TestFilePermissionsCorrectSpecialFlags(t *testing.T) {
 func TestFilePermissionsPropagatesError(t *testing.T) {
 	testDirPath := createTestFiles(t)
 	nonExistentFilePath := filepath.Join(testDirPath, "non-existent-file")
-	_, err := localfilereader.FilePermissions(context.Background(), nonExistentFilePath)
+	_, err := localfilereader.FilePermissions(context.Background(), nonExistentFilePath, "")
 	if err == nil {
 		t.Errorf("localfilereader.FilePermissions(%s) didn't return an error", nonExistentFilePath)
 	}
@@ -219,7 +531,7 @@ func TestFilePermissionsPropagatesError(t *testing.T) {
 func TestFileOwnerCurrentUser(t *testing.T) {
 	testDirPath := createTestFiles(t)
 	testFilePath := filepath.Join(testDirPath, fileName)
-	perm, err := localfilereader.FilePermissions(context.Background(), testFilePath)
+	perm, err := localfilereader.FilePermissions(context.Background(), testFilePath, "")
 	if err != nil {
 		t.Fatalf("localfilereader.FilePermissions(%s) had unexpected error: %v", testFilePath, err)
 	}
@@ -240,11 +552,11 @@ func TestFileOwnerCurrentUser(t *testing.T) {
 func TestFilePermissionsDontChange(t *testing.T) {
 	testDirPath := createTestFiles(t)
 	testFilePath := filepath.Join(testDirPath, fileName)
-	perm1, err := localfilereader.FilePermissions(context.Background(), testFilePath)
+	perm1, err := localfilereader.FilePermissions(context.Background(), testFilePath, "")
 	if err != nil {
 		t.Fatalf("localfilereader.FilePermissions(%s) had unexpected error: %v", testFilePath, err)
 	}
-	perm2, err := localfilereader.FilePermissions(context.Background(), testFilePath)
+	perm2, err := localfilereader.FilePermissions(context.Background(), testFilePath, "")
 	if err != nil {
 		t.Fatalf("localfilereader.FilePermissions(%s) had unexpected error: %v", testFilePath, err)
 	}
